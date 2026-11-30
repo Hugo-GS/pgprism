@@ -14,7 +14,12 @@ SECRET = "validation-secret-marker"
 
 @pytest.fixture
 def client(tmp_path: Path):
-    with TestClient(create_app(ProfileStorage(tmp_path / "validation.db"))) as client:
+    app = create_app(ProfileStorage(tmp_path / "validation.db"))
+    with TestClient(
+        app,
+        base_url="http://127.0.0.1:8000",
+        headers={"X-PgPrism-Token": app.state.auth_token},
+    ) as client:
         yield client
 
 

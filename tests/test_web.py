@@ -17,7 +17,11 @@ def test_client(tmp_path: Path) -> Iterator[TestClient]:
     db_path = tmp_path / "web_profiles.db"
     storage = ProfileStorage(db_path=db_path)
     app = create_app(storage=storage)
-    with TestClient(app) as client:
+    with TestClient(
+        app,
+        base_url="http://127.0.0.1:8000",
+        headers={"X-PgPrism-Token": app.state.auth_token},
+    ) as client:
         yield client
 
 
@@ -279,7 +283,11 @@ def test_lifespan_closes_pools_on_shutdown(tmp_path: Path):
         app = create_app()
         constructor.assert_not_called()
         assert not db_path.exists()
-        with TestClient(app) as client:
+        with TestClient(
+            app,
+            base_url="http://127.0.0.1:8000",
+            headers={"X-PgPrism-Token": app.state.auth_token},
+        ) as client:
             constructor.assert_called_once_with()
             assert db_path.is_file()
             mock_close.assert_not_called()
@@ -298,7 +306,11 @@ def test_lifespan_uses_injected_storage_without_constructing_another(tmp_path: P
     ) as constructor:
         app = create_app(storage=storage)
         constructor.assert_not_called()
-        with TestClient(app) as client:
+        with TestClient(
+            app,
+            base_url="http://127.0.0.1:8000",
+            headers={"X-PgPrism-Token": app.state.auth_token},
+        ) as client:
             created = client.post("/api/profiles", json={"name": "injected", "username": "reader"})
             assert created.status_code == 201
             assert client.get("/api/profiles").json() == [created.json()]
