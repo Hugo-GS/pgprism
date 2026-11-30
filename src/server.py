@@ -9,7 +9,12 @@ from mcp.server.apps import Apps
 from mcp.server.mcpserver import MCPServer
 from mcp_types import ToolAnnotations
 
-from src.database import DatabaseManager, close_all_pools
+from src.database import (
+    DatabaseManager,
+    close_all_pools,
+    sanitize_error_message,
+    validate_database_name,
+)
 from src.security import SecurityError
 from src.storage import ProfileStorage
 
@@ -109,18 +114,23 @@ def create_server(
 
         Mutating queries (INSERT, UPDATE, DELETE, DROP, ALTER, TRUNCATE, etc.) are blocked.
         """
+        password: str | None = None
         try:
             db = _get_active_db()
+            password = getattr(getattr(db, "profile", None), "password", None)
             return dict(db.execute_query(query=query, max_rows=max_rows))
         except (SecurityError, ValueError) as e:
-            return {"status": "error", "message": str(e)}
+            return {"status": "error", "message": sanitize_error_message(str(e), password)}
         except Exception as e:
-            return {"status": "error", "message": f"Database execution error: {e}"}
+            safe_error = sanitize_error_message(str(e), password)
+            return {"status": "error", "message": f"Database execution error: {safe_error}"}
 
     def explain_query(query: str, analyze: bool = False) -> dict[str, Any]:
         """Explains the execution plan for a read-only SQL query."""
+        password: str | None = None
         try:
             db = _get_active_db()
+            password = getattr(getattr(db, "profile", None), "password", None)
             if analyze:
                 plan_json = db.explain_query(query=query, analyze=True, as_json=True)
                 plan_text = _format_json_plan_to_text(plan_json)
@@ -132,9 +142,10 @@ def create_server(
                     plan_json = None
             return {"status": "ok", "plan": plan_text, "plan_json": plan_json}
         except (SecurityError, ValueError) as e:
-            return {"status": "error", "message": str(e)}
+            return {"status": "error", "message": sanitize_error_message(str(e), password)}
         except Exception as e:
-            return {"status": "error", "message": f"Explain execution error: {e}"}
+            safe_error = sanitize_error_message(str(e), password)
+            return {"status": "error", "message": f"Explain execution error: {safe_error}"}
 
     if enable_ui:
         apps = Apps()
@@ -225,8 +236,11 @@ def create_server(
     @server.tool(annotations=READONLY_ANNOTATIONS)
     def test_connection() -> dict[str, Any]:
         """Tests connectivity to the active PostgreSQL database and returns the server version or error."""  # noqa: E501
+        password: str | None = None
         try:
             db = _get_active_db()
+            raw_pw = getattr(getattr(db, "profile", None), "password", None)
+            password = raw_pw if isinstance(raw_pw, str) else None
             success, message = db.test_connection(timeout=5.0)
             if success:
                 return {
@@ -239,13 +253,13 @@ def create_server(
                 "status": "error",
                 "connected": False,
                 "database": db.current_database,
-                "error": message,
+                "error": sanitize_error_message(message, password),
             }
         except Exception as e:
             return {
                 "status": "error",
                 "connected": False,
-                "error": str(e),
+                "error": sanitize_error_message(str(e), password),
             }
 
     @server.tool(annotations=READONLY_ANNOTATIONS)
@@ -258,9 +272,10 @@ def create_server(
     def select_database(database_name: str) -> dict[str, Any]:
         """Switches the target database for subsequent queries and schema exploration."""
         _get_active_db()
-        cleaned = database_name.strip()
-        if not cleaned:
-            return {"status": "error", "message": "Database name cannot be empty."}
+        try:
+            cleaned = validate_database_name(database_name)
+        except ValueError as e:
+            return {"status": "error", "message": str(e)}
         active_state["current_db"] = cleaned
         return {
             "status": "ok",

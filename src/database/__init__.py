@@ -1,7 +1,7 @@
 """PostgreSQL database access package."""
 
 from src.database.manager import DatabaseManager
-from src.database.pool import PoolManager
+from src.database.pool import PoolManager, sanitize_error_message, validate_database_name
 from src.database.types import (
     ColumnInfo,
     JsonPrimitive,
@@ -31,5 +31,7 @@ __all__ = [
     "TableDescription",
     "TableInfo",
     "close_all_pools",
+    "sanitize_error_message",
     "serialize_value",
+    "validate_database_name",
 ]

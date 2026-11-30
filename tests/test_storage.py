@@ -288,3 +288,29 @@ def test_search_profiles(temp_storage: ProfileStorage):
 
     # No match
     assert temp_storage.search_profiles("nonexistent_cluster") == []
+
+
+def test_database_url_percent_decodes_credentials_and_db(
+    temp_storage: ProfileStorage, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        "postgresql://my%40user:p%40ss%3Aword%2F1@db.example.com:5433/my%20db?sslmode=verify-full",
+    )
+    profile = temp_storage.get_active_profile()
+    assert profile is not None
+    assert profile.username == "my@user"
+    assert profile.password == "p@ss:word/1"
+    assert profile.database == "my db"
+    assert profile.sslmode == "verify-full"
+
+
+@pytest.mark.parametrize("field", ["host", "database", "username"])
+@pytest.mark.parametrize("bad_value", ["good\nport=9999", "good\x00bad", "good\rbad"])
+def test_profile_rejects_control_characters(field: str, bad_value: str):
+    from pydantic import ValidationError
+
+    kwargs = {"name": "ctrl-test", "username": "reader", field: bad_value}
+    with pytest.raises(ValidationError):
+        ProfileCreate.model_validate(kwargs)
+

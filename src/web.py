@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 
 from src.credentials import CredentialStoreError
-from src.database import DatabaseManager, close_all_pools
+from src.database import DatabaseManager, close_all_pools, sanitize_error_message
 from src.storage import (
     CredentialReentryRequiredError,
     Profile,
@@ -541,9 +541,10 @@ def create_app(
         try:
             return db.list_databases()
         except Exception as e:
+            safe_error = sanitize_error_message(str(e), profile.password)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to query server databases: {e}",
+                detail=f"Failed to query server databases: {safe_error}",
             ) from e
 
     @app.post("/api/profiles/test")

@@ -404,3 +404,113 @@ def test_serialize_value_handles_nan_and_infinity():
     assert _serialize_value(float("inf")) is None
     assert _serialize_value(Decimal("123.45")) == 123.45
     assert _serialize_value(Decimal("100")) == 100
+
+
+def test_conninfo_blocks_dbname_parameter_injection(sample_profile: Profile):
+    from psycopg.conninfo import conninfo_to_dict
+
+    prod_profile = sample_profile.model_copy(
+        update={
+            "host": "prod.internal",
+            "password": "SUPER_SECRET_PASSWORD",
+            "sslmode": "verify-full",
+        }
+    )
+    injected_db = "appdb host=attacker.com port=9999 sslmode=disable"
+    manager = PoolManager(prod_profile, database=injected_db)
+    parsed = conninfo_to_dict(manager.get_conninfo(), **manager._connect_kwargs())
+
+    assert parsed["host"] == "prod.internal"
+    assert str(parsed["port"]) == "5432"
+    assert parsed["sslmode"] == "verify-full"
+    assert parsed["user"] == "test_user"
+    assert parsed["password"] == "SUPER_SECRET_PASSWORD"
+    assert parsed["dbname"] == injected_db
+    assert "hostaddr" not in parsed
+    assert "default_transaction_read_only=on" in str(parsed["options"])
+
+
+def test_conninfo_safely_escapes_special_passwords(sample_profile: Profile):
+    from psycopg.conninfo import conninfo_to_dict
+
+    tricky_password = "my 'secret' \\ pass host=evil.com sslmode=disable"
+    profile = sample_profile.model_copy(update={"password": tricky_password})
+    manager = PoolManager(profile)
+    parsed = conninfo_to_dict(manager.get_conninfo(), **manager._connect_kwargs())
+
+    assert parsed["host"] == "localhost"
+    assert parsed["sslmode"] == "prefer"
+    assert parsed["password"] == tricky_password
+
+
+def test_conninfo_blocks_host_and_username_injection(sample_profile: Profile):
+    from psycopg.conninfo import conninfo_to_dict
+
+    profile = sample_profile.model_copy(
+        update={
+            "host": "prod.internal port=9999 sslmode=disable",
+            "username": "reader host=attacker.com",
+        }
+    )
+    manager = PoolManager(profile)
+    parsed = conninfo_to_dict(manager.get_conninfo(), **manager._connect_kwargs())
+
+    assert parsed["host"] == "prod.internal port=9999 sslmode=disable"
+    assert parsed["user"] == "reader host=attacker.com"
+    assert str(parsed["port"]) == "5432"
+    assert parsed["sslmode"] == "prefer"
+
+
+@pytest.mark.parametrize(
+    "bad_db",
+    [
+        "",
+        "   ",
+        "mydb\nport=9999",
+        "mydb\rhost=evil",
+        "mydb\x00evil",
+        "a" * 64,
+    ],
+)
+def test_validate_database_name_rejects_invalid_values(bad_db: str):
+    from src.database import validate_database_name
+
+    with pytest.raises(ValueError):
+        validate_database_name(bad_db)
+
+
+def test_test_connection_sanitizes_password_in_errors(sample_profile: Profile):
+    secret = "my super secret pass"
+    profile = sample_profile.model_copy(update={"password": secret})
+    manager = PoolManager(profile)
+    raw_error = (
+        f"connection failed: password='{secret}' "
+        f"postgresql://test_user:{secret}@localhost:5432/test_db"
+    )
+    with patch("src.database.pool.psycopg.connect", side_effect=RuntimeError(raw_error)):
+        ok, msg = manager.test_connection(timeout=1.0)
+    assert ok is False
+    assert secret not in msg
+    assert "[REDACTED]" in msg
+
+
+def test_list_databases_checks_connect_privilege(sample_profile: Profile):
+    db = DatabaseManager(sample_profile)
+    mock_cursor = MagicMock()
+    mock_cursor.fetchall.return_value = [("app_db",)]
+    mock_conn = MagicMock()
+    mock_conn.__enter__.return_value = mock_conn
+    mock_conn.cursor.return_value.__enter__.return_value = mock_cursor
+    mock_conn.transaction.return_value.__enter__.return_value = MagicMock()
+    mock_pool = MagicMock()
+    mock_pool.connection.return_value = mock_conn
+
+    with patch.object(db._pool, "get_pool", return_value=mock_pool):
+        assert db.list_databases() == ["app_db"]
+
+    executed_sql = [call.args[0] for call in mock_cursor.execute.call_args_list]
+    assert any(
+        "has_database_privilege" in sql and "datallowconn = true" in sql for sql in executed_sql
+    )
+
+
