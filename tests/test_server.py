@@ -525,3 +525,58 @@ def test_main_closes_pools_even_when_run_raises():
             main()
     mock_create.return_value.run.assert_called_once_with(transport="stdio")
     mock_close.assert_called_once()
+
+
+@pytest.mark.anyio
+async def test_select_database_rejects_control_chars_and_oversize(
+    storage_with_profile: ProfileStorage,
+):
+    server = create_server(storage=storage_with_profile)
+    for bad_name in ("", "   ", "db\nhost=evil.com", "db\x00x", "d" * 64):
+        result = await _call_tool(server, "select_database", {"database_name": bad_name})
+        payload = json.loads(_text(result.content[0]))
+        assert payload["status"] == "error"
+
+
+@pytest.mark.anyio
+async def test_select_database_injection_cannot_override_host(storage_with_profile: ProfileStorage):
+    from psycopg.conninfo import conninfo_to_dict
+
+    from src.database.pool import PoolManager
+
+    server = create_server(storage=storage_with_profile)
+    injected = "dev_db host=attacker.com port=9999 sslmode=disable"
+    res = await _call_tool(server, "select_database", {"database_name": injected})
+    assert json.loads(_text(res.content[0]))["status"] == "ok"
+
+    captured_conninfo: list[str] = []
+
+    def fake_connect(conninfo: str, **_kwargs):
+        captured_conninfo.append(conninfo)
+        raise RuntimeError("refused")
+
+    with patch("src.database.pool.psycopg.connect", side_effect=fake_connect):
+        await _call_tool(server, "test_connection", {})
+
+    assert len(captured_conninfo) == 1
+    active = storage_with_profile.get_active_profile()
+    assert active is not None
+    parsed = conninfo_to_dict(captured_conninfo[0], **PoolManager(active)._connect_kwargs())
+    assert parsed["host"] == "localhost"
+    assert str(parsed["port"]) == "5432"
+    assert parsed["sslmode"] == "prefer"
+    assert parsed["dbname"] == injected
+
+
+@pytest.mark.anyio
+async def test_read_query_redacts_password_in_driver_error(storage_with_profile: ProfileStorage):
+    server = create_server(storage=storage_with_profile)
+    with patch("src.database.pool.ConnectionPool") as mock_cp:
+        mock_cp.return_value.connection.side_effect = RuntimeError(
+            "failed connecting with password=dev_password"
+        )
+        result = await _call_tool(server, "read_query", {"query": "SELECT 1"})
+    text = _text(result.content[0])
+    assert "dev_password" not in text
+    assert "[REDACTED]" in text
+

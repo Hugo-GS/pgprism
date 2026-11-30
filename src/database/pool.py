@@ -1,13 +1,16 @@
 """Connection pool management for PostgreSQL."""
 
 import hashlib
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from typing import Any, ClassVar
+from urllib.parse import quote
 
 import psycopg
+from psycopg.conninfo import make_conninfo
 from psycopg_pool import ConnectionPool, PoolClosed
 
 from src.storage import Profile
@@ -16,6 +19,36 @@ MAX_POOLS = 4
 POOL_MAX_SIZE = 3
 POOL_MAX_IDLE_S = 60.0
 APPLICATION_NAME = "pgprism"
+MAX_PG_IDENTIFIER_BYTES = 63
+
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CONNINFO_PASSWORD_RE = re.compile(r"(?i)(\bpassword\s*=\s*)(?:'(?:\\.|[^'])*'|\S+)")
+_URL_PASSWORD_RE = re.compile(r"(?i)(postgres(?:ql)?://[^:@/\s]+:)([^@/\s]+)(@)")
+
+
+def validate_database_name(database: str) -> str:
+    """Validate and normalize a PostgreSQL target database name."""
+    cleaned = database.strip()
+    if not cleaned:
+        raise ValueError("Database name cannot be empty.")
+    if _CONTROL_CHAR_RE.search(cleaned):
+        raise ValueError("Database name cannot contain control characters.")
+    if len(cleaned.encode("utf-8")) > MAX_PG_IDENTIFIER_BYTES:
+        raise ValueError(
+            f"Database name exceeds PostgreSQL's {MAX_PG_IDENTIFIER_BYTES}-byte identifier limit."
+        )
+    return cleaned
+
+
+def sanitize_error_message(message: str, password: str | None = None) -> str:
+    """Scrub connection secrets from driver or libpq error messages before surfacing them."""
+    sanitized = _CONNINFO_PASSWORD_RE.sub(r"\1[REDACTED]", message)
+    sanitized = _URL_PASSWORD_RE.sub(r"\1[REDACTED]\3", sanitized)
+    if isinstance(password, str) and password:
+        for candidate in {password, quote(password, safe="")}:
+            if candidate:
+                sanitized = sanitized.replace(candidate, "[REDACTED]")
+    return sanitized
 
 
 def _close_quietly(pools: Iterable[ConnectionPool]) -> None:
@@ -33,27 +66,30 @@ class PoolManager:
 
     def __init__(self, profile: Profile, database: str | None = None) -> None:
         self.profile = profile
-        self.current_database = database or profile.database or "postgres"
+        self.current_database = validate_database_name(database or profile.database or "postgres")
 
     def set_database(self, database: str) -> None:
         """Switches the active database for the connection."""
-        if not database or not database.strip():
-            raise ValueError("Database name cannot be empty.")
-        self.current_database = database.strip()
+        self.current_database = validate_database_name(database)
+
+    def _resolve_database(self, db_override: str | None = None) -> str:
+        if db_override is not None:
+            return validate_database_name(db_override)
+        return self.current_database
 
     def get_conninfo(self, db_override: str | None = None) -> str:
-        """Constructs a PostgreSQL libpq connection string."""
-        target_db = db_override or self.current_database
-        parts = [
-            f"host={self.profile.host}",
-            f"port={self.profile.port}",
-            f"dbname={target_db}",
-            f"user={self.profile.username}",
-            f"sslmode={self.profile.sslmode}",
-        ]
+        """Constructs a properly escaped PostgreSQL libpq connection string."""
+        target_db = self._resolve_database(db_override)
+        params: dict[str, Any] = {
+            "host": self.profile.host,
+            "port": self.profile.port,
+            "dbname": target_db,
+            "user": self.profile.username,
+            "sslmode": self.profile.sslmode,
+        }
         if self.profile.password:
-            parts.append(f"password={self.profile.password}")
-        return " ".join(parts)
+            params["password"] = self.profile.password
+        return make_conninfo(**params)
 
     @staticmethod
     def _pool_identity(profile: Profile, database: str) -> str:
@@ -77,7 +113,7 @@ class PoolManager:
         }
 
     def get_pool(self, db_override: str | None = None) -> ConnectionPool:
-        target_db = db_override or self.current_database
+        target_db = self._resolve_database(db_override)
         identity = self._pool_identity(self.profile, target_db)
         key = self._pool_key(self.profile, target_db)
         to_close: list[ConnectionPool] = []
@@ -151,7 +187,7 @@ class PoolManager:
                 version = row[0] if row else "Unknown PostgreSQL version"
                 return True, version
         except Exception as e:
-            return False, str(e)
+            return False, sanitize_error_message(str(e), self.profile.password)
 
     @classmethod
     def close_all(cls) -> None:

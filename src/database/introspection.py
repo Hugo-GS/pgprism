@@ -12,7 +12,13 @@ from src.database.types import (
 def list_databases(pool: PoolManager) -> list[str]:
     """Lists accessible non-template databases on the PostgreSQL server."""
     with pool.connect() as conn, conn.cursor() as cur:
-        cur.execute("SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname")
+        cur.execute(
+            "SELECT datname FROM pg_database "
+            "WHERE datistemplate = false "
+            "  AND datallowconn = true "
+            "  AND has_database_privilege(current_user, datname, 'CONNECT') "
+            "ORDER BY datname"
+        )
         return [str(r[0]) for r in cur.fetchall()]
 
 

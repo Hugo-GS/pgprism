@@ -439,3 +439,27 @@ def test_frontend_xss_and_postmessage_hardening(web_env):
         assert 'value="verify-ca"' in index_html
         assert 'value="verify-full"' in index_html
 
+
+def test_list_profile_databases_redacts_password_on_error(web_env):
+    from unittest.mock import patch
+
+    app, storage = web_env
+    saved = storage.save_profile(
+        ProfileCreate(name="prod", username="reader", password="top-secret-db-pass")
+    )
+    with (
+        TestClient(
+            app,
+            base_url="http://127.0.0.1:8000",
+            headers={"X-PgPrism-Token": app.state.auth_token},
+        ) as client,
+        patch("src.web.DatabaseManager") as mock_db,
+    ):
+        mock_db.return_value.list_databases.side_effect = RuntimeError(
+            "connect failed with password=top-secret-db-pass"
+        )
+        res = client.get(f"/api/profiles/{saved.id}/databases")
+    assert res.status_code == 500
+    assert "top-secret-db-pass" not in res.text
+    assert "[REDACTED]" in res.text
+

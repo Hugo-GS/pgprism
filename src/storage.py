@@ -1,12 +1,13 @@
 import logging
 import os
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, cast
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -102,6 +103,15 @@ def _safe_sslmode(raw: str | None) -> SSLMode:
     return "prefer"
 
 
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _reject_control_chars(value: str, field_name: str) -> str:
+    if _CONTROL_CHAR_RE.search(value):
+        raise ValueError(f"Field '{field_name}' cannot contain control characters.")
+    return value
+
+
 class ProfileCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     host: str = Field(default="localhost", min_length=1)
@@ -118,6 +128,11 @@ class ProfileCreate(BaseModel):
         if not v or not str(v).strip():
             return "postgres"
         return str(v).strip()
+
+    @field_validator("host", "database", "username")
+    @classmethod
+    def reject_control_characters(cls, v: str, info: Any) -> str:
+        return _reject_control_chars(v, info.field_name or "value")
 
 
 class ProfileUpdate(BaseModel):
@@ -139,6 +154,13 @@ class ProfileUpdate(BaseModel):
             return None
         stripped = str(v).strip()
         return stripped or "postgres"
+
+    @field_validator("host", "database", "username")
+    @classmethod
+    def reject_control_characters(cls, v: str | None, info: Any) -> str | None:
+        if v is None:
+            return None
+        return _reject_control_chars(v, info.field_name or "value")
 
     @model_validator(mode="after")
     def reject_explicit_nulls(self) -> "ProfileUpdate":
@@ -325,11 +347,19 @@ class ProfileStorage:
         now = datetime.now(timezone.utc).isoformat()
         if database_url:
             parsed = urlparse(database_url)
-            username = parsed.username or os.environ.get("PGUSER", "postgres")
-            password = parsed.password or os.environ.get("PGPASSWORD", "")
+            username = (
+                unquote(parsed.username)
+                if parsed.username is not None
+                else os.environ.get("PGUSER", "postgres")
+            )
+            password = (
+                unquote(parsed.password)
+                if parsed.password is not None
+                else os.environ.get("PGPASSWORD", "")
+            )
             host = parsed.hostname or os.environ.get("PGHOST", "localhost")
             port = parsed.port or _safe_port(os.environ.get("PGPORT", "5432"))
-            db_path = parsed.path.lstrip("/") if parsed.path else ""
+            db_path = unquote(parsed.path.lstrip("/")) if parsed.path else ""
             database = db_path if db_path else os.environ.get("PGDATABASE", "postgres")
             query_params = parse_qs(parsed.query)
             sslmode = _safe_sslmode(
