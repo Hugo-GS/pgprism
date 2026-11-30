@@ -10,6 +10,7 @@ from typing import Any, ClassVar
 from urllib.parse import quote
 
 import psycopg
+from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg_pool import ConnectionPool, PoolClosed
 
@@ -147,10 +148,14 @@ class PoolManager:
 
     @contextmanager
     def read_only_transaction(self, conn: psycopg.Connection) -> Iterator[None]:
-        """Runs a transaction with an explicit PostgreSQL read-only mode."""
+        """Runs a transaction with explicit PostgreSQL read-only mode and statement timeout."""
+        timeout_ms = int(self.profile.statement_timeout_ms)
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute("SET TRANSACTION READ ONLY")
+                cur.execute(
+                    sql.SQL("SET LOCAL statement_timeout = {}").format(sql.Literal(timeout_ms))
+                )
             yield
 
     def _checkout(self, stack: ExitStack, db_override: str | None) -> psycopg.Connection:

@@ -514,3 +514,59 @@ def test_list_databases_checks_connect_privilege(sample_profile: Profile):
     )
 
 
+def test_execute_query_uses_pipeline_and_sets_local_timeout(sample_profile: Profile):
+    from psycopg import sql as pg_sql
+
+    profile = sample_profile.model_copy(update={"statement_timeout_ms": 15000})
+    db = DatabaseManager(profile)
+
+    col = MagicMock()
+    col.name = "val"
+    mock_cursor = MagicMock()
+    mock_cursor.description = [col]
+    mock_cursor.fetchmany.return_value = [(1,)]
+
+    mock_conn = MagicMock()
+    mock_conn.__enter__.return_value = mock_conn
+    mock_conn.cursor.return_value.__enter__.return_value = mock_cursor
+    mock_conn.transaction.return_value.__enter__.return_value = MagicMock()
+    mock_conn.pipeline.return_value.__enter__.return_value = MagicMock()
+
+    mock_pool = MagicMock()
+    mock_pool.connection.return_value = mock_conn
+    with patch.object(db._pool, "get_pool", return_value=mock_pool):
+        result = db.execute_query("SELECT 1 AS val")
+
+    assert result["rows"] == [{"val": 1}]
+    mock_conn.pipeline.assert_called_once_with()
+    mock_cursor.execute.assert_any_call("SET TRANSACTION READ ONLY")
+    expected_timeout_stmt = pg_sql.SQL("SET LOCAL statement_timeout = {}").format(
+        pg_sql.Literal(15000)
+    )
+    mock_cursor.execute.assert_any_call(expected_timeout_stmt)
+
+
+def test_explain_query_uses_pipeline_and_rejects_nested_commands(sample_profile: Profile):
+    db = DatabaseManager(sample_profile)
+    with pytest.raises(SecurityError):
+        db.explain_query("EXPLAIN SELECT 1")
+    with pytest.raises(SecurityError):
+        db.explain_query("SHOW server_version")
+
+    mock_cursor = MagicMock()
+    mock_cursor.fetchall.return_value = [("Result  (cost=0.00..0.01 rows=1 width=4)",)]
+    mock_conn = MagicMock()
+    mock_conn.__enter__.return_value = mock_conn
+    mock_conn.cursor.return_value.__enter__.return_value = mock_cursor
+    mock_conn.transaction.return_value.__enter__.return_value = MagicMock()
+    mock_conn.pipeline.return_value.__enter__.return_value = MagicMock()
+    mock_pool = MagicMock()
+    mock_pool.connection.return_value = mock_conn
+
+    with patch.object(db._pool, "get_pool", return_value=mock_pool):
+        plan = db.explain_query("SELECT 1")
+
+    assert "Result" in plan
+    mock_conn.pipeline.assert_called_once_with()
+
+
