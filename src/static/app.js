@@ -80,13 +80,28 @@ function getFormData() {
 }
 
 function escapeHtml(str) {
-    if (!str) return '';
+    if (str === null || str === undefined) return '';
     return String(str)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#039;');
+}
+
+function formatApiError(err, fallback = 'Request failed') {
+    if (!err) return fallback;
+    if (typeof err.detail === 'string' && err.detail.trim()) return err.detail;
+    if (Array.isArray(err.detail) && err.detail.length > 0) {
+        return err.detail
+            .map(item => {
+                const field = Array.isArray(item.loc) ? item.loc.slice(1).join('.') : '';
+                return field ? `${field}: ${item.msg}` : String(item.msg || 'Invalid value');
+            })
+            .join('; ');
+    }
+    if (typeof err.message === 'string' && err.message.trim()) return err.message;
+    return fallback;
 }
 
 function truncate(str, max = 40) {
@@ -107,13 +122,21 @@ async function loadProfiles(query = '') {
     try {
         const url = query && query.trim() ? `/api/profiles?q=${encodeURIComponent(query.trim())}` : '/api/profiles';
         const res = await fetch(url);
+        if (res.status === 401) {
+            window.location.reload();
+            return;
+        }
         const data = await res.json();
+        if (!res.ok) {
+            showAlert(formatApiError(data, 'Failed to load profiles.'), true);
+            return;
+        }
         const container = document.getElementById('profilesList');
         const countEl = document.getElementById('profilesCount');
         countEl.textContent = `${data.length} ${data.length === 1 ? 'profile' : 'profiles'}`;
         if (data.length === 0) {
             container.innerHTML = query.trim()
-                ? `<tr><td colspan="6" class="fc-empty"><strong>No matching profiles</strong>No profiles matching "${query.trim()}".</td></tr>`
+                ? `<tr><td colspan="6" class="fc-empty"><strong>No matching profiles</strong>No profiles matching "${escapeHtml(query.trim())}".</td></tr>`
                 : '<tr><td colspan="6" class="fc-empty"><strong>No profiles configured</strong>Add one with the form below.</td></tr>';
             if (!query.trim()) updateActiveProfileHeader(null);
             return;
@@ -125,6 +148,8 @@ async function loadProfiles(query = '') {
         }
 
         container.innerHTML = data.map(p => {
+            const profileId = Number(p.id);
+            const timeoutMs = Number(p.statement_timeout_ms) || 30000;
             const uri = `${p.username}@${p.host}:${p.port}/${p.database}`;
             const displayUri = truncate(uri, 40);
             const displayName = truncate(p.name, 40);
@@ -133,12 +158,12 @@ async function loadProfiles(query = '') {
                 <td><span class="profile-name" title="${escapeHtml(p.name)}">${escapeHtml(displayName)}</span></td>
                 <td><span class="profile-uri" title="${escapeHtml(uri)}">${escapeHtml(displayUri)}</span></td>
                 <td class="fc-mono">${escapeHtml(p.sslmode)}</td>
-                <td class="num fc-mono">${p.statement_timeout_ms || 30000} ms</td>
+                <td class="num fc-mono">${timeoutMs} ms</td>
                 <td>${p.is_active ? '<span class="fc-badge fc-badge-success">Active</span>' : '<span class="fc-badge fc-badge-idle">Idle</span>'}</td>
                 <td>
                     <div class="row-actions">
-                        ${p.is_active ? '' : `<button type="button" onclick="activateProfile(${p.id})" class="fc-btn">Select</button>`}
-                        <button type="button" onclick="openSettingsModal(${p.id})" class="fc-btn fc-btn-ghost fc-btn-icon" title="Settings" aria-label="Settings for ${escapeHtml(p.name)}">
+                        ${p.is_active ? '' : `<button type="button" onclick="activateProfile(${profileId})" class="fc-btn">Select</button>`}
+                        <button type="button" onclick="openSettingsModal(${profileId})" class="fc-btn fc-btn-ghost fc-btn-icon" title="Settings" aria-label="Settings for ${escapeHtml(p.name)}">
                             <svg class="fc-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
                         </button>
                     </div>
@@ -241,11 +266,19 @@ async function testConnection() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(data),
         });
+        if (res.status === 401) {
+            window.location.reload();
+            return;
+        }
         const result = await res.json();
+        if (!res.ok) {
+            showAlert(formatApiError(result, 'Connection test failed.'), true);
+            return;
+        }
         if (result.success) {
             showAlert('Connected: ' + result.message);
         } else {
-            showAlert(result.message, true);
+            showAlert(result.message || 'Connection failed.', true);
         }
     } catch (err) {
         showAlert('Connection error: ' + err.message, true);
@@ -462,6 +495,10 @@ document.getElementById('profileForm').addEventListener('submit', async (e) => {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(data),
         });
+        if (res.status === 401) {
+            window.location.reload();
+            return;
+        }
         if (res.ok) {
             showAlert('Profile saved.');
             document.getElementById('profileForm').reset();
@@ -472,7 +509,7 @@ document.getElementById('profileForm').addEventListener('submit', async (e) => {
             await loadEnvInfo();
         } else {
             const err = await res.json();
-            showAlert(err.detail || 'Save failed', true);
+            showAlert(formatApiError(err, 'Save failed'), true);
         }
     } catch (err) {
         showAlert('Connection error: ' + err.message, true);
@@ -507,6 +544,10 @@ if (settingsForm) {
                 body: JSON.stringify(payload),
             });
 
+            if (res.status === 401) {
+                window.location.reload();
+                return;
+            }
             if (res.ok) {
                 showAlert('Profile updated successfully.');
                 closeSettingsModal();
@@ -514,7 +555,7 @@ if (settingsForm) {
                 await loadEnvInfo();
             } else {
                 const err = await res.json();
-                showAlert(err.detail || 'Update failed', true);
+                showAlert(formatApiError(err, 'Update failed'), true);
             }
         } catch (err) {
             showAlert('Connection error: ' + err.message, true);

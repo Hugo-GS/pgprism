@@ -802,6 +802,11 @@
         .replace(/'/g, "&#39;");
     }
 
+    function toNum(val, fallback = 0) {
+      const n = Number(val);
+      return Number.isFinite(n) ? n : fallback;
+    }
+
     function sendAppHandshake() {
       try {
         if (window.parent && window.parent !== window) {
@@ -842,8 +847,9 @@
       return p;
     }
 
-    // MCP Apps postMessage bridge
+    // MCP Apps postMessage bridge (only accept messages from the embedding parent frame)
     window.addEventListener("message", (event) => {
+      if (window.parent === window || event.source !== window.parent) return;
       if (!event.data) return;
       let msg = event.data;
       if (typeof msg === "string") {
@@ -927,28 +933,29 @@
     }
 
     function flattenTree(node, parent, depth) {
+      const hasActualRows = node["Actual Rows"] !== undefined && node["Actual Rows"] !== null;
       const flat = {
         node,
         parent,
         depth,
-        cost: node["Total Cost"] || 0,
-        startupCost: node["Startup Cost"] || 0,
-        actualTime: node["Actual Total Time"] || 0,
-        actualStartupTime: node["Actual Startup Time"] || 0,
-        actualRows: node["Actual Rows"] !== undefined ? node["Actual Rows"] * (node["Actual Loops"] || 1) : null,
-        planRows: node["Plan Rows"] || 0,
-        type: node["Node Type"] || "Unknown",
-        relation: node["Relation Name"] || node["Index Name"] || "",
+        cost: toNum(node["Total Cost"], 0),
+        startupCost: toNum(node["Startup Cost"], 0),
+        actualTime: toNum(node["Actual Total Time"], 0),
+        actualStartupTime: toNum(node["Actual Startup Time"], 0),
+        actualRows: hasActualRows ? toNum(node["Actual Rows"], 0) * toNum(node["Actual Loops"], 1) : null,
+        planRows: toNum(node["Plan Rows"], 0),
+        type: String(node["Node Type"] || "Unknown"),
+        relation: String(node["Relation Name"] || node["Index Name"] || ""),
         exclusiveCost: 0,
         exclusiveTime: 0
       };
 
       let childrenCost = 0;
       let childrenTime = 0;
-      if (node.Plans) {
+      if (Array.isArray(node.Plans)) {
         node.Plans.forEach(child => {
-          childrenCost += child["Total Cost"] || 0;
-          childrenTime += child["Actual Total Time"] || 0;
+          childrenCost += toNum(child["Total Cost"], 0);
+          childrenTime += toNum(child["Actual Total Time"], 0);
         });
       }
       flat.exclusiveCost = Math.max(0, flat.cost - childrenCost);
@@ -956,21 +963,25 @@
 
       flatNodes.push(flat);
 
-      if (node.Plans) {
+      if (Array.isArray(node.Plans)) {
         node.Plans.forEach(child => flattenTree(child, node, depth + 1));
       }
     }
 
     function updateMetrics(rootPlan, planningTime, executionTime) {
-      const totalCost = rootPlan ? rootPlan["Total Cost"] : 0;
-      const actualTotalTime = rootPlan ? rootPlan["Actual Total Time"] : null;
-      const actualRows = rootPlan ? rootPlan["Actual Rows"] : "-";
+      const totalCost = rootPlan ? toNum(rootPlan["Total Cost"], 0) : 0;
+      const hasActualTime = rootPlan && rootPlan["Actual Total Time"] !== undefined && rootPlan["Actual Total Time"] !== null;
+      const actualTotalTime = hasActualTime ? toNum(rootPlan["Actual Total Time"], 0) : null;
+      const hasActualRows = rootPlan && rootPlan["Actual Rows"] !== undefined && rootPlan["Actual Rows"] !== null;
+      const actualRows = hasActualRows ? toNum(rootPlan["Actual Rows"], 0) : null;
+      const planMs = planningTime !== null && planningTime !== undefined ? toNum(planningTime, NaN) : NaN;
+      const execMs = executionTime !== null && executionTime !== undefined ? toNum(executionTime, NaN) : NaN;
 
       document.getElementById("metric-total-cost").textContent = totalCost ? totalCost.toLocaleString() : "-";
       document.getElementById("metric-total-time").textContent = actualTotalTime !== null ? actualTotalTime.toFixed(3) + " ms" : "-";
-      document.getElementById("metric-planning-time").textContent = planningTime !== null && planningTime !== undefined ? planningTime.toFixed(3) + " ms" : "-";
-      document.getElementById("metric-exec-time").textContent = executionTime !== null && executionTime !== undefined ? executionTime.toFixed(3) + " ms" : (actualTotalTime ? actualTotalTime.toFixed(3) + " ms" : "-");
-      document.getElementById("metric-actual-rows").textContent = actualRows !== null && actualRows !== undefined ? actualRows.toLocaleString() : "-";
+      document.getElementById("metric-planning-time").textContent = Number.isFinite(planMs) ? planMs.toFixed(3) + " ms" : "-";
+      document.getElementById("metric-exec-time").textContent = Number.isFinite(execMs) ? execMs.toFixed(3) + " ms" : (actualTotalTime !== null ? actualTotalTime.toFixed(3) + " ms" : "-");
+      document.getElementById("metric-actual-rows").textContent = actualRows !== null ? actualRows.toLocaleString() : "-";
 
       // Peak node
       if (flatNodes.length > 0) {
@@ -987,7 +998,7 @@
         return;
       }
 
-      const totalCost = rootPlan["Total Cost"] || 1;
+      const totalCost = toNum(rootPlan["Total Cost"], 1) || 1;
       const treeDom = buildNodeDom(rootPlan, totalCost, true);
       container.appendChild(treeDom);
 
@@ -1006,16 +1017,25 @@
         selectNode(node, card);
       };
 
-      const cost = node["Total Cost"] || 0;
-      const costPct = totalCost > 0 ? ((cost / totalCost) * 100).toFixed(1) : 0;
+      const cost = toNum(node["Total Cost"], 0);
+      const costPctNum = totalCost > 0 ? Math.min(100, Math.max(0, (cost / totalCost) * 100)) : 0;
+      const costPct = costPctNum.toFixed(1);
       const isSeqScan = node["Node Type"] === "Seq Scan";
-      const isSevere = costPct >= 60 || (isSeqScan && cost > 300);
-      const isWarning = costPct >= 30;
+      const isSevere = costPctNum >= 60 || (isSeqScan && cost > 300);
+      const isWarning = costPctNum >= 30;
 
       if (isSevere) card.classList.add("bottleneck-severe");
       else if (isWarning) card.classList.add("bottleneck-warning");
 
-      const relationName = node["Relation Name"] ? `${node["Schema"] ? node["Schema"] + "." : ""}${node["Relation Name"]}` : (node["Index Name"] || "");
+      const relationName = node["Relation Name"]
+        ? `${node["Schema"] ? node["Schema"] + "." : ""}${node["Relation Name"]}`
+        : (node["Index Name"] || "");
+      const rowsVal = node["Actual Rows"] !== undefined && node["Actual Rows"] !== null
+        ? toNum(node["Actual Rows"], 0)
+        : toNum(node["Plan Rows"], 0);
+      const hasActualTime = node["Actual Total Time"] !== undefined && node["Actual Total Time"] !== null;
+      const actualTimeVal = hasActualTime ? toNum(node["Actual Total Time"], 0) : 0;
+      const actualLoopsVal = toNum(node["Actual Loops"], 1);
 
       card.innerHTML = `
         <div class="node-header">
@@ -1024,7 +1044,7 @@
         </div>
         ${relationName ? `<div class="node-subtext">${escapeHtml(relationName)}</div>` : ''}
         <div class="cost-bar-container">
-          <div class="cost-bar-fill ${isSevere ? 'red' : (isWarning ? 'amber' : '')}" style="width: ${Math.max(5, costPct)}%"></div>
+          <div class="cost-bar-fill ${isSevere ? 'red' : (isWarning ? 'amber' : '')}" style="width: ${Math.max(5, costPctNum)}%"></div>
         </div>
         <div class="node-stats-grid">
           <div class="stat-row">
@@ -1033,16 +1053,16 @@
           </div>
           <div class="stat-row">
             <span class="stat-lbl">Rows:</span>
-            <span class="stat-val">${node["Actual Rows"] !== undefined ? node["Actual Rows"] : (node["Plan Rows"] || 0)}</span>
+            <span class="stat-val">${escapeHtml(rowsVal)}</span>
           </div>
-          ${node["Actual Total Time"] !== undefined ? `
+          ${hasActualTime ? `
             <div class="stat-row">
               <span class="stat-lbl">Time:</span>
-              <span class="stat-val">${node["Actual Total Time"].toFixed(2)}ms</span>
+              <span class="stat-val">${actualTimeVal.toFixed(2)}ms</span>
             </div>
             <div class="stat-row">
               <span class="stat-lbl">Loops:</span>
-              <span class="stat-val">${node["Actual Loops"] || 1}</span>
+              <span class="stat-val">${escapeHtml(actualLoopsVal)}</span>
             </div>
           ` : ''}
         </div>
@@ -1050,7 +1070,7 @@
 
       wrapper.appendChild(card);
 
-      if (node.Plans && node.Plans.length > 0) {
+      if (Array.isArray(node.Plans) && node.Plans.length > 0) {
         wrapper.classList.add("has-children");
         const childrenContainer = document.createElement("div");
         childrenContainer.className = "children-container";
@@ -1070,8 +1090,8 @@
         cardElement.classList.add("selected");
       }
 
-      document.getElementById("drawer-node-name").textContent = node["Node Type"] || "Node";
-      const cost = node["Total Cost"] || 0;
+      document.getElementById("drawer-node-name").textContent = String(node["Node Type"] || "Node");
+      const cost = toNum(node["Total Cost"], 0);
       document.getElementById("drawer-cost-pill").textContent = `Cost: ${cost.toFixed(2)}`;
 
       const drawerContent = document.getElementById("drawer-content");
@@ -1127,33 +1147,43 @@
 
       flatNodes.forEach(item => {
         const node = item.node;
+        const planRows = toNum(node["Plan Rows"], 0);
+        const hasActualRows = node["Actual Rows"] !== undefined && node["Actual Rows"] !== null;
+        const rawActualRows = hasActualRows ? toNum(node["Actual Rows"], 0) : 0;
+        const nodeCost = toNum(node["Total Cost"], 0);
+        const rowsRemoved = toNum(node["Rows Removed by Filter"], 0);
+        const nodeType = String(node["Node Type"] || "Node");
+        const relName = String(node["Relation Name"] || "table");
+        const filterText = String(node["Filter"] || "");
+
         // 1. Sequential Scan on large table
-        if (node["Node Type"] === "Seq Scan" && (node["Plan Rows"] > 1000 || (node["Actual Rows"] && node["Actual Rows"] > 1000))) {
+        if (nodeType === "Seq Scan" && (planRows > 1000 || (hasActualRows && rawActualRows > 1000))) {
+          const processedRows = hasActualRows ? rawActualRows : planRows;
           alerts.push({
             type: "danger",
-            title: `Sequential Scan on ${escapeHtml(node["Relation Name"] || "table")}`,
-            desc: `Full table scan processed ${node["Actual Rows"] || node["Plan Rows"]} rows with total cost ${node["Total Cost"]}. Consider adding an index on filter columns: ${escapeHtml(node["Filter"] || "none")}.`
+            title: `Sequential Scan on ${relName}`,
+            desc: `Full table scan processed ${processedRows.toLocaleString()} rows with total cost ${nodeCost.toFixed(1)}. Consider adding an index on filter columns: ${filterText || "none"}.`
           });
         }
 
         // 2. High Rows Removed by Filter
-        if (node["Rows Removed by Filter"] && node["Rows Removed by Filter"] > 2000) {
+        if (rowsRemoved > 2000) {
           alerts.push({
             type: "warning",
-            title: `High Rows Discarded (${node["Rows Removed by Filter"].toLocaleString()} rows) in ${escapeHtml(node["Node Type"] || "Node")}`,
-            desc: `The database retrieved rows and filtered them in-memory. An index covering '${escapeHtml(node["Filter"] || "")}' could avoid scanning non-matching rows.`
+            title: `High Rows Discarded (${rowsRemoved.toLocaleString()} rows) in ${nodeType}`,
+            desc: `The database retrieved rows and filtered them in-memory. An index covering '${filterText}' could avoid scanning non-matching rows.`
           });
         }
 
         // 3. Row estimation mismatch (>5x)
-        if (node["Actual Rows"] !== undefined && node["Plan Rows"] > 0) {
-          const act = node["Actual Rows"] * (node["Actual Loops"] || 1);
-          const est = node["Plan Rows"];
+        if (hasActualRows && planRows > 0) {
+          const act = rawActualRows * toNum(node["Actual Loops"], 1);
+          const est = planRows;
           const ratio = act > 0 ? est / act : 1;
           if (ratio > 8 || ratio < 0.12) {
             alerts.push({
               type: "warning",
-              title: `Row Estimate Mismatch in ${escapeHtml(node["Node Type"] || "Node")}`,
+              title: `Row Estimate Mismatch in ${nodeType}`,
               desc: `Planner estimated ${est.toLocaleString()} rows but observed ${act.toLocaleString()} rows (${(act / est).toFixed(1)}x difference). Run ANALYZE on this table to update statistics.`
             });
           }
@@ -1170,24 +1200,29 @@
           </div>
         `;
       } else {
+        const validAlertTypes = new Set(["danger", "warning", "info"]);
         alerts.forEach(al => {
+          const alertType = validAlertTypes.has(al.type) ? al.type : "info";
           const el = document.createElement("div");
-          el.className = `alert-item alert-${al.type}`;
-          el.innerHTML = `
-            <div class="alert-body">
-              <strong>${al.title}</strong>
-              ${al.desc}
-            </div>
-          `;
+          el.className = `alert-item alert-${alertType}`;
+          const body = document.createElement("div");
+          body.className = "alert-body";
+          const strong = document.createElement("strong");
+          strong.textContent = al.title;
+          body.appendChild(strong);
+          body.appendChild(document.createTextNode(al.desc));
+          el.appendChild(body);
           alertsContainer.appendChild(el);
         });
       }
 
       // Breakdown stats
       const breakdownEl = document.getElementById("execution-breakdown");
-      const totalCost = rootPlan ? rootPlan["Total Cost"] : 0;
+      const totalCost = rootPlan ? toNum(rootPlan["Total Cost"], 0) : 0;
       const scans = flatNodes.filter(n => n.type.includes("Scan"));
       const joins = flatNodes.filter(n => n.type.includes("Join") || n.type === "Hash");
+      const planMs = planningTime !== null && planningTime !== undefined ? toNum(planningTime, NaN) : NaN;
+      const execMs = executionTime !== null && executionTime !== undefined ? toNum(executionTime, NaN) : NaN;
 
       breakdownEl.innerHTML = `
         <div style="display:flex; justify-content:space-between; padding:0.35rem 0; border-bottom:1px solid var(--border-subtle)">
@@ -1204,7 +1239,7 @@
         </div>
         <div style="display:flex; justify-content:space-between; padding:0.35rem 0;">
           <span style="color:var(--text-secondary)">Planning vs Execution:</span>
-          <span style="color:var(--text); font-weight:600">${planningTime ? planningTime.toFixed(2) + "ms" : "-"} / ${executionTime ? executionTime.toFixed(2) + "ms" : "-"}</span>
+          <span style="color:var(--text); font-weight:600">${Number.isFinite(planMs) ? planMs.toFixed(2) + "ms" : "-"} / ${Number.isFinite(execMs) ? execMs.toFixed(2) + "ms" : "-"}</span>
         </div>
       `;
 
@@ -1224,7 +1259,7 @@
           <td>${item.actualTime ? item.actualTime.toFixed(2) + " ms" : "-"}</td>
           <td>${item.cost.toFixed(1)}</td>
           <td>${item.actualRows !== null ? item.actualRows.toLocaleString() : "-"} / ${item.planRows.toLocaleString()}</td>
-          <td><span class="pill ${estRatio.startsWith('0.') || parseFloat(estRatio) > 5 ? 'pill-amber' : 'pill-emerald'}">${estRatio}</span></td>
+          <td><span class="pill ${estRatio.startsWith('0.') || parseFloat(estRatio) > 5 ? 'pill-amber' : 'pill-emerald'}">${escapeHtml(estRatio)}</span></td>
           <td><strong>${costPct}%</strong></td>
         `;
         tbody.appendChild(tr);

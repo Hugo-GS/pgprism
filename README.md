@@ -56,7 +56,7 @@ src/
    ```bash
    .venv/bin/python3 -m src.web
    ```
-   Open [http://localhost:8000](http://localhost:8000) in your browser:
+   Open the tokenized URL printed in your terminal (for example `http://127.0.0.1:8000/?token=...`, or set `PGPRISM_WEB_PORT` to use another port). PgPrism stores an `HttpOnly; SameSite=Strict` session cookie and strips the token from the address bar:
    - Add your database connection parameters (Host, Port, Database, User, Password, SSL mode).
    - Click **Test Connection** to verify connectivity.
    - Click **Save Profile** to store metadata in SQLite and the password in your OS secret store. Your OS may ask you to unlock the keychain.
@@ -184,6 +184,9 @@ Saved connection passwords use the operating system's secret store through [Pyth
 Run the web UI and MCP client as the same OS user and in the same desktop session. On Linux, both need access to the session D-Bus. Installing the Python package alone does not install or unlock a desktop secret service. GNOME Keyring provides Secret Service; KDE users can use KWallet with its D-Bus bindings.
 
 PgPrism accepts only native OS backends. Plaintext files, `keyrings.alt` file backends, null keyrings and custom backends are rejected. If `keyring` selects a chain, PgPrism pins one native backend rather than falling through to another store. A locked or unavailable store raises an explicit error; HTTP requests return 503. Profiles with empty passwords and environment-only connections do not require a stored secret.
+
+#### Local Web UI security
+Each start of `pgprism-web` generates a random startup token and prints a tokenized loopback URL (`http://127.0.0.1:8000/?token=...`). Opening that URL sets an `HttpOnly; SameSite=Strict` session cookie and redirects to `/` so the token is not left in browser history. Requests must use a loopback `Host` header (`127.0.0.1`, `localhost`, or `[::1]`) to block DNS rebinding, and state-changing requests validate same-origin `Origin`, `Referer`, and `Sec-Fetch-Site` headers against CSRF. All responses set `X-Frame-Options: DENY` and CSP headers (`connect-src 'none'; frame-ancestors 'none'` on `/ui/explain-viewer` and `/ui/data-grid`). Changing `host`, `port`, `username`, or weakening `sslmode` on a profile with a saved password requires re-entering the password so saved secrets cannot be silently redirected to another host.
 
 #### HTTP validation errors
 Invalid requests return HTTP 422 with a `detail` list containing only `type`, `loc` and `msg` for each validation error. Responses omit received values, the request body and raw exception context, which can contain connection passwords. This applies to profile creation, connection tests, malformed JSON and invalid profile IDs. Validation failures do not save profiles or credentials.

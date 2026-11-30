@@ -602,8 +602,9 @@
       return null;
     }
 
-    // MCP Apps postMessage listener
+    // MCP Apps postMessage listener (only accept messages from the embedding parent frame)
     window.addEventListener("message", (event) => {
+      if (window.parent === window || event.source !== window.parent) return;
       if (!event.data) return;
       let msg = event.data;
       if (typeof msg === "string") {
@@ -844,7 +845,13 @@
     }
 
     function escapeHtml(str) {
-      return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      if (str === null || str === undefined) return "";
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }
 
     function closeDrawer() {

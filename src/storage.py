@@ -5,11 +5,11 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from src.credentials import CredentialStore, CredentialStoreError, OSCredentialStore
 
@@ -70,14 +70,46 @@ def _safe_port(raw: str) -> int:
     return port if 1 <= port <= 65535 else 5432
 
 
+SSLMode = Literal["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]
+
+SSLMODE_STRENGTH: dict[str, int] = {
+    "disable": 0,
+    "allow": 1,
+    "prefer": 2,
+    "require": 3,
+    "verify-ca": 4,
+    "verify-full": 5,
+}
+
+_NON_NULLABLE_UPDATE_FIELDS: tuple[str, ...] = (
+    "name",
+    "host",
+    "port",
+    "database",
+    "username",
+    "sslmode",
+    "statement_timeout_ms",
+)
+
+
+class CredentialReentryRequiredError(ValueError):
+    """Raised when a profile destination changes without re-entering its saved password."""
+
+
+def _safe_sslmode(raw: str | None) -> SSLMode:
+    if raw in SSLMODE_STRENGTH:
+        return cast(SSLMode, raw)
+    return "prefer"
+
+
 class ProfileCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
-    host: str = Field(default="localhost")
+    host: str = Field(default="localhost", min_length=1)
     port: int = Field(default=5432, ge=1, le=65535)
     database: str = Field(default="postgres")
     username: str = Field(..., min_length=1)
     password: str = Field(default="", repr=False)
-    sslmode: str = Field(default="prefer")
+    sslmode: SSLMode = Field(default="prefer")
     statement_timeout_ms: int = Field(default=30000, ge=1000, le=300000)
 
     @field_validator("database", mode="before")
@@ -92,12 +124,12 @@ class ProfileUpdate(BaseModel):
     """Partial update payload — only provided fields are changed."""
 
     name: str | None = Field(default=None, min_length=1, max_length=100)
-    host: str | None = None
+    host: str | None = Field(default=None, min_length=1)
     port: int | None = Field(default=None, ge=1, le=65535)
     database: str | None = None
     username: str | None = Field(default=None, min_length=1)
     password: str | None = Field(default=None, repr=False)
-    sslmode: str | None = None
+    sslmode: SSLMode | None = None
     statement_timeout_ms: int | None = Field(default=None, ge=1000, le=300000)
 
     @field_validator("database", mode="before")
@@ -107,6 +139,13 @@ class ProfileUpdate(BaseModel):
             return None
         stripped = str(v).strip()
         return stripped or "postgres"
+
+    @model_validator(mode="after")
+    def reject_explicit_nulls(self) -> "ProfileUpdate":
+        for field in _NON_NULLABLE_UPDATE_FIELDS:
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"Field '{field}' cannot be null.")
+        return self
 
 
 class Profile(ProfileCreate):
@@ -293,7 +332,9 @@ class ProfileStorage:
             db_path = parsed.path.lstrip("/") if parsed.path else ""
             database = db_path if db_path else os.environ.get("PGDATABASE", "postgres")
             query_params = parse_qs(parsed.query)
-            sslmode = query_params.get("sslmode", [os.environ.get("PGSSLMODE", "prefer")])[0]
+            sslmode = _safe_sslmode(
+                query_params.get("sslmode", [os.environ.get("PGSSLMODE", "prefer")])[0]
+            )
             return Profile(
                 id=0,
                 name="env-default",
@@ -318,7 +359,7 @@ class ProfileStorage:
                 database=os.environ.get("PGDATABASE", "postgres"),
                 username=os.environ.get("PGUSER", "postgres"),
                 password=os.environ.get("PGPASSWORD", ""),
-                sslmode=os.environ.get("PGSSLMODE", "prefer"),
+                sslmode=_safe_sslmode(os.environ.get("PGSSLMODE", "prefer")),
                 statement_timeout_ms=30000,
                 is_active=True,
                 created_at=now,
@@ -444,6 +485,8 @@ class ProfileStorage:
         """Apply only the fields present in *patch*, leaving the rest untouched."""
         now = datetime.now(timezone.utc).isoformat()
         new_reference = None
+        old_reference = None
+        password_provided = False
         try:
             with self._get_connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
@@ -455,10 +498,30 @@ class ProfileStorage:
 
                 changes = patch.model_dump(exclude_unset=True)
 
-                # Password handling: None means "don't touch", explicit value replaces.
+                # Password handling: None or omitted means "don't touch"; explicit string replaces
+                # (including "" to clear).
                 old_reference = existing["credential_id"]
-                if "password" in changes:
-                    new_password = changes.pop("password")
+                new_password = changes.pop("password", None)
+                password_provided = new_password is not None
+
+                if old_reference and not password_provided:
+                    target_changed = (
+                        ("host" in changes and changes["host"] != existing["host"])
+                        or ("port" in changes and changes["port"] != existing["port"])
+                        or ("username" in changes and changes["username"] != existing["username"])
+                        or (
+                            "sslmode" in changes
+                            and SSLMODE_STRENGTH[changes["sslmode"]]
+                            < SSLMODE_STRENGTH.get(existing["sslmode"], 0)
+                        )
+                    )
+                    if target_changed:
+                        raise CredentialReentryRequiredError(
+                            "Re-enter the password when changing host, port, username, "
+                            "or weakening sslmode for a profile with a saved password."
+                        )
+
+                if password_provided:
                     new_reference = self._store_password(new_password) if new_password else None
                     credential_id = new_reference
                 else:
@@ -486,7 +549,7 @@ class ProfileStorage:
             self._discard_secret(new_reference)
             raise
 
-        if "password" in patch.model_dump(exclude_unset=True):
+        if password_provided:
             self._discard_secret(old_reference)
 
         return self.get_profile(profile_id)

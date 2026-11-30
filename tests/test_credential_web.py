@@ -11,7 +11,12 @@ from src.web import create_app
 
 def test_profile_responses_never_return_password(tmp_path: Path):
     storage = ProfileStorage(tmp_path / "web.db")
-    with TestClient(create_app(storage)) as client:
+    app = create_app(storage)
+    with TestClient(
+        app,
+        base_url="http://127.0.0.1:8000",
+        headers={"X-PgPrism-Token": app.state.auth_token},
+    ) as client:
         response = client.post(
             "/api/profiles",
             json={
@@ -49,7 +54,12 @@ def test_keyring_failure_is_service_unavailable_without_changes(tmp_path: Path):
     from src.credentials import CredentialStoreError
 
     storage = ProfileStorage(tmp_path / "web.db")
-    with TestClient(create_app(storage)) as client:
+    app = create_app(storage)
+    with TestClient(
+        app,
+        base_url="http://127.0.0.1:8000",
+        headers={"X-PgPrism-Token": app.state.auth_token},
+    ) as client:
         with patch.object(
             storage.credential_store,
             "set",

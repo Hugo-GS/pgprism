@@ -139,8 +139,10 @@
                                             <select class="fc-select" id="sslmode">
                                                 <option value="prefer">prefer</option>
                                                 <option value="require">require</option>
-                                                <option value="disable">disable</option>
+                                                <option value="verify-ca">verify-ca</option>
+                                                <option value="verify-full">verify-full</option>
                                                 <option value="allow">allow</option>
+                                                <option value="disable">disable</option>
                                             </select>
                                         </div>
                                         <div>
@@ -548,6 +550,7 @@
                         <div>
                             <label class="fc-field-label" for="edit-password">New Password</label>
                             <input class="fc-input" id="edit-password" type="password" placeholder="Leave blank to keep existing password" autocomplete="new-password">
+                            <small class="fc-field-hint">Required when changing host, port, username, or weakening SSL mode.</small>
                         </div>
                         <div class="field-row" style="grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);">
                             <div>
@@ -555,8 +558,10 @@
                                 <select class="fc-select" id="edit-sslmode">
                                     <option value="prefer">prefer</option>
                                     <option value="require">require</option>
-                                    <option value="disable">disable</option>
+                                    <option value="verify-ca">verify-ca</option>
+                                    <option value="verify-full">verify-full</option>
                                     <option value="allow">allow</option>
+                                    <option value="disable">disable</option>
                                 </select>
                             </div>
                             <div>

@@ -119,7 +119,11 @@ def test_partial_update_empty_patch_is_noop(storage: ProfileStorage):
 def client(tmp_path: Path) -> Iterator[TestClient]:
     storage = ProfileStorage(db_path=tmp_path / "web.db")
     app = create_app(storage=storage)
-    with TestClient(app) as c:
+    with TestClient(
+        app,
+        base_url="http://127.0.0.1:8000",
+        headers={"X-PgPrism-Token": app.state.auth_token},
+    ) as c:
         yield c
 
 
@@ -168,12 +172,22 @@ def test_patch_updates_name(client: TestClient):
 
 def test_patch_updates_host_and_port(client: TestClient):
     created = _create(client)
-    res = client.patch(f"/api/profiles/{created['id']}", json={"host": "db.prod", "port": 5433})
+    rejected = client.patch(
+        f"/api/profiles/{created['id']}", json={"host": "db.prod", "port": 5433}
+    )
+    assert rejected.status_code == 400
+    assert "Re-enter the password" in rejected.json()["detail"]
+
+    res = client.patch(
+        f"/api/profiles/{created['id']}",
+        json={"host": "db.prod", "port": 5433, "password": "original"},
+    )
     assert res.status_code == 200
     data = res.json()
     assert data["host"] == "db.prod"
     assert data["port"] == 5433
     assert data["name"] == "test-profile"
+    assert "original" not in res.text
 
 
 def test_patch_assigns_new_password_without_returning_it(client: TestClient):
@@ -203,7 +217,7 @@ def test_patch_duplicate_name_conflict(client: TestClient):
 
 
 def test_patch_same_name_no_conflict(client: TestClient):
-    created = _create(client, name="keep-name")
+    created = _create(client, name="keep-name", password="")
     res = client.patch(f"/api/profiles/{created['id']}", json={"name": "keep-name", "port": 5433})
     assert res.status_code == 200
     assert res.json()["port"] == 5433
