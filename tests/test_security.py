@@ -158,3 +158,150 @@ def test_rejects_explain_with_nested_mutation(sql: str):
 def test_rejects_expanded_dangerous_functions(sql: str):
     with pytest.raises(SecurityError, match="Forbidden function"):
         validate_readonly_query(sql)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        'SELECT U&"\\0073et_config"(\'statement_timeout\', \'0\', false)',
+        'SELECT u&"\\0070g_sleep"(10)',
+        'SELECT pg_catalog.U&"\\0070g_read_file"(\'/etc/passwd\')',
+        'SELECT * FROM U&"\\0064blink"(\'dbname=mydb\', \'DELETE FROM users\') AS t(a text)',
+        'SELECT U&"!0073et_config" UESCAPE \'!\' (\'statement_timeout\', \'0\', false)',
+        'SELECT U&"\\+000073et_config"(\'default_transaction_read_only\', \'off\', false)',
+        'EXPLAIN ANALYZE SELECT U&"\\0070g_sleep"(10)',
+    ],
+)
+def test_rejects_unicode_escaped_identifier_bypasses(sql: str):
+    with pytest.raises(SecurityError, match="Unicode-escaped"):
+        validate_readonly_query(sql)
+
+
+def test_rejects_unicode_escaped_identifiers_on_legacy_sqlglot_token_layout(monkeypatch):
+    """Ensure U&\"...\" is still blocked if sqlglot tokenizes it as VAR('U') + AMP + IDENTIFIER."""
+    from sqlglot import Token, TokenType
+
+    from src.security import _reject_unicode_escaped_identifiers
+
+    fake_tokens = [
+        Token(TokenType.SELECT, "SELECT", start=0, end=5),
+        Token(TokenType.VAR, "U", start=7, end=7),
+        Token(TokenType.AMP, "&", start=8, end=8),
+        Token(TokenType.IDENTIFIER, "\\0073et_config", start=9, end=24),
+    ]
+    monkeypatch.setattr("src.security.sqlglot.tokenize", lambda *_a, **_k: fake_tokens)
+    with pytest.raises(SecurityError, match="Unicode-escaped"):
+        _reject_unicode_escaped_identifiers('SELECT U&"\\0073et_config"()')
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM dblink('dbname=mydb', 'DELETE FROM users') AS t(a text)",
+        "SELECT * FROM public.dblink('dbname=mydb', 'DROP TABLE users') AS t(a text)",
+        "SELECT dblink_connect_u('conn', 'host=evil.example')",
+        "SELECT dblink_get_result('conn')",
+        "SELECT pg_stat_reset()",
+        "SELECT pg_stat_reset_shared('bgwriter')",
+        "SELECT pg_stat_reset_single_table_counters(12345)",
+        "SELECT pg_stat_statements_reset()",
+        "SELECT pg_notify('jobs', 'trigger')",
+        "SELECT lo_creat(0)",
+        "SELECT lo_from_bytea(0, '\\xdeadbeef')",
+        "SELECT lo_put(12345, 0, '\\x01')",
+        "SELECT lo_get(12345)",
+        "SELECT lo_open(12345, 0)",
+        "SELECT loread(1, 10)",
+        "SELECT lowrite(1, '\\x01')",
+        "SELECT * FROM pg_ls_logdir()",
+        "SELECT * FROM pg_ls_waldir()",
+        "SELECT * FROM pg_ls_tmpdir()",
+        "SELECT pg_file_write('/tmp/pwn', 'x', false)",
+        "SELECT pg_advisory_unlock_shared(1)",
+        "SELECT pg_try_advisory_xact_lock(1)",
+        "SELECT pg_create_physical_replication_slot('slot1')",
+        "SELECT pg_create_logical_replication_slot('slot1', 'pgoutput')",
+        "SELECT pg_drop_replication_slot('slot1')",
+        "SELECT * FROM pg_logical_slot_get_changes('slot1', NULL, NULL)",
+        "SELECT pg_replication_slot_advance('slot1', '0/1')",
+        "SELECT pg_backup_start('lbl')",
+        "SELECT pg_start_backup('lbl')",
+        "SELECT nextval('users_id_seq')",
+        "SELECT setval('users_id_seq', 9999)",
+        "SELECT brin_summarize_new_values('my_idx')",
+        "SELECT gin_clean_pending_list('my_idx')",
+        "VALUES (set_config('statement_timeout', '0', false))",
+        "SELECT * FROM ROWS FROM (pg_sleep(10))",
+        "SELECT * FROM (SELECT 1) a, LATERAL dblink('dbname=x', 'DROP TABLE u') AS t(x text)",
+    ],
+)
+def test_rejects_read_only_side_effect_and_bypass_functions(sql: str):
+    with pytest.raises(SecurityError, match="Forbidden function"):
+        validate_readonly_query(sql)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "DO $$ BEGIN DROP TABLE users; END $$;",
+        "CALL my_procedure()",
+        "PREPARE p AS DELETE FROM users",
+        "EXECUTE p",
+        "LISTEN my_channel",
+        "NOTIFY my_channel, 'payload'",
+        "VACUUM users",
+        "ANALYZE users",
+        "REINDEX TABLE users",
+        "REFRESH MATERIALIZED VIEW my_mv",
+        "RESET ALL",
+        "DISCARD ALL",
+        "LOCK TABLE users IN ACCESS EXCLUSIVE MODE",
+        "DESCRIBE users",
+        "SHOW server_version; COMMIT; BEGIN READ WRITE; DROP TABLE users",
+        "EXPLAIN SELECT 1; DROP TABLE users",
+        "EXPLAIN EXPLAIN SELECT 1",
+        "EXPLAIN SHOW server_version",
+        "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d UNION SELECT * FROM users",
+        "SELECT * FROM (SELECT * FROM users FOR UPDATE) t",
+        "(SELECT * FROM users FOR SHARE)",
+        "SELECT 1 UNION SELECT * FROM users FOR UPDATE",
+        "SELECT * INTO evil_copy FROM users UNION SELECT * FROM users",
+    ],
+)
+def test_rejects_destructive_commands_and_nested_mutations(sql: str):
+    with pytest.raises(SecurityError):
+        validate_readonly_query(sql)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 1 UNION SELECT 2",
+        "SELECT id FROM a UNION ALL SELECT id FROM b",
+        "SELECT id FROM a INTERSECT SELECT id FROM b",
+        "SELECT id FROM a EXCEPT SELECT id FROM b",
+        "WITH x AS (SELECT 1 AS id) SELECT id FROM x UNION SELECT 2",
+        "(SELECT 1)",
+        "(SELECT 1) UNION (SELECT 2)",
+        "VALUES (1, 'a'), (2, 'b')",
+        "SELECT 1; -- trailing comment",
+        "SELECT 'U&\"not_an_identifier\"'",
+        'SELECT $$U&"not_an_identifier"$$',
+        'SELECT 1 /* U&"not_an_identifier" */',
+        'SELECT u & "mask" FROM flags',
+        "SELECT pg_size_pretty(pg_database_size(current_database()))",
+        "SELECT lower(name), log(10), current_setting('server_version') FROM users",
+        "EXPLAIN ANALYZE SELECT 1 UNION SELECT 2",
+    ],
+)
+def test_allows_legitimate_readonly_queries(sql: str):
+    validated = validate_readonly_query(sql)
+    assert validated
+
+
+def test_validate_readonly_query_can_disallow_commands():
+    with pytest.raises(SecurityError, match="Command 'EXPLAIN'"):
+        validate_readonly_query("EXPLAIN SELECT 1", allow_commands=False)
+    with pytest.raises(SecurityError, match="Command 'SHOW'"):
+        validate_readonly_query("SHOW server_version", allow_commands=False)
+

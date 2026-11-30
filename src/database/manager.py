@@ -58,8 +58,11 @@ class DatabaseManager:
         clean_sql = validate_readonly_query(query)
 
         with self._pool.connect() as conn, conn.cursor() as cur:
-            # Dynamic SQL is intentional here: it was validated as read-only above.
-            cur.execute(cast("LiteralString", clean_sql), params)
+            # Execute inside a pipeline so psycopg uses Extended Query Protocol
+            # (PQsendQueryParams), which rejects multi-statement SQL at the wire layer.
+            with conn.pipeline():
+                # Dynamic SQL is intentional here: it was validated as read-only above.
+                cur.execute(cast("LiteralString", clean_sql), params)
 
             if not cur.description:
                 return {"columns": [], "rows": [], "row_count": 0, "truncated": False}
@@ -85,7 +88,7 @@ class DatabaseManager:
         self, query: str, analyze: bool = False, as_json: bool = False
     ) -> str | list[dict[str, Any]] | dict[str, Any]:
         """Explains the execution plan of a read-only query."""
-        clean_sql = validate_readonly_query(query)
+        clean_sql = validate_readonly_query(query, allow_commands=False)
 
         if as_json:
             prefix = (
@@ -97,8 +100,10 @@ class DatabaseManager:
         full_sql = prefix + clean_sql
 
         with self._pool.connect() as conn, conn.cursor() as cur:
-            # Dynamic SQL is intentional here: the query was validated as read-only above.
-            cur.execute(cast("LiteralString", full_sql))
+            # Execute inside a pipeline to enforce Extended Query Protocol (single statement).
+            with conn.pipeline():
+                # Dynamic SQL is intentional here: the query was validated as read-only above.
+                cur.execute(cast("LiteralString", full_sql))
             rows = cur.fetchall()
 
             if as_json:

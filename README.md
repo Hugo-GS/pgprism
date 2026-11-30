@@ -162,12 +162,14 @@ Or run `pi mcp add pgprism --cwd /path/to/pgprism -- /path/to/pgprism/.venv/bin/
 ## Security Notes
 
 ### Read-Only Enforcement
-All queries pass through two defense layers:
-1. **AST Layer**: `sqlglot` parses and validates queries, rejecting mutations.
-2. **Session Layer**: PostgreSQL `default_transaction_read_only = on` + explicit `SET TRANSACTION READ ONLY`.
+All queries pass through multiple defense layers:
+1. **AST & Token Layer**: `sqlglot` parses and validates queries, rejecting mutations, write CTEs, `SELECT INTO`, row locks, Unicode-escaped identifiers (`U&"..."`), `dblink*`, large-object/filesystem/stats-reset/advisory-lock/replication/backup functions, and multi-statement queries.
+2. **Wire-Protocol Layer**: User queries execute inside a `psycopg` pipeline (Extended Query Protocol / `PQsendQueryParams`), which rejects multi-statement SQL at the PostgreSQL protocol level.
+3. **Session & Transaction Layer**: PostgreSQL `default_transaction_read_only = on` plus explicit `SET TRANSACTION READ ONLY` and `SET LOCAL statement_timeout` inside every transaction.
+4. **Database Role (Recommended)**: For production or shared databases, connect with a dedicated least-privilege read-only PostgreSQL role (for example `pg_read_all_data` or explicit `GRANT SELECT`), since application-side checks cannot inspect side effects inside custom `VOLATILE` or untrusted procedural functions.
 
 ### Statement Timeout
-Each profile has a configurable `statement_timeout_ms` (default: 30,000ms / 30s). This prevents runaway queries from consuming server resources. Configure via the Web UI or when creating profiles.
+Each profile has a configurable `statement_timeout_ms` (default: 30,000ms / 30s), enforced both at connection time and per transaction (`SET LOCAL statement_timeout`). This prevents runaway queries from consuming server resources. Configure via the Web UI or when creating profiles.
 
 ### EXPLAIN ANALYZE
 The `explain_query` tool with `analyze=True` **actually executes the query** to collect real timing data. While the query itself is validated as read-only, complex analytical queries may impact server performance. Use with caution on production databases.
